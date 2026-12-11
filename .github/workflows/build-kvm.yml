@@ -1,0 +1,189 @@
+name: build-kvm
+
+# 测试构建：r204 + KVM + DroidSpace。只产出 artifact，不发布。
+on:
+  push:
+    branches: [build/kvm]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-kvm
+  cancel-in-progress: true
+
+env:
+  # 全部固定到 r204（2026-12-06）构建时用的提交
+  BAKASU_SHA: 8b98ae9133db451b18069e162fd888742f7d2dd3
+  BAKASU_VERSION: "35304"
+  NOMOUNT_SHA: 588906ee06537c179b16fc3130859d9a95efce9e
+  CLANG_SHA: 40fb9b651e8e6a4429e7de7a93467fa27dc9e6b2
+  GCC_TAG: android-12.1.0_r27
+  SUSFS_URL: https://raw.githubusercontent.com/EnderPhantomWing/kernel-patch/7ff3f408a2d53a1bb806d0226099353a85f90c61/susfs_patch_to_4.14.patch
+  SUSFS_SHA256: 20f63b290998423c931e2ba5a38032771b984e0a6691a8b66f5da83f143f00bb
+  HOOKS_URL: https://raw.githubusercontent.com/JackA1ltman/NonGKI_Kernel_Build_2nd/466c4a9ba171f5be5b844f156399f768ef539adb/Patches/susfs_inline_hook_patches.sh
+  HOOKS_SHA256: 9afa89ee6474b80e2615096b926c1d8eef1cb7585f74130a375fbe6cf63d00f2
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 检出本分支
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            make bc bison flex openssl libssl-dev libelf-dev cpio kmod dos2unix \
+            device-tree-compiler python3 curl ca-certificates \
+            binutils binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: 编译 kvmtest
+        run: |
+          mkdir -p dist
+          aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -o dist/kvmtest src/.github/kvmtest.c
+          aarch64-linux-gnu-strip dist/kvmtest
+          file dist/kvmtest
+
+      - name: 下载工具链
+        run: |
+          base=https://android.googlesource.com/platform/prebuilts/gcc/linux-x86
+          get() {
+            mkdir -p "$2"
+            curl -fsSL --retry 5 --retry-delay 10 -o t.tgz "$base/$1/+archive/refs/tags/$GCC_TAG.tar.gz"
+            tar -C "$2" -xzf t.tgz && rm t.tgz
+          }
+          get aarch64/aarch64-linux-android-4.9 gcc64
+          get arm/arm-linux-androideabi-4.9 gcc32
+          git init -q clang
+          git -C clang fetch -q --depth=1 \
+            https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078 "$CLANG_SHA"
+          git -C clang checkout -q FETCH_HEAD
+          for d in clang gcc64 gcc32; do echo "$PWD/$d/bin" >> "$GITHUB_PATH"; done
+
+      - name: 应用 SUSFS
+        working-directory: src
+        run: |
+          curl -fsSL --retry 5 -o ../susfs.patch "$SUSFS_URL"
+          echo "$SUSFS_SHA256  ../susfs.patch" | sha256sum -c
+          patch -p1 < ../susfs.patch
+          sed -i 's/^orig_flow:$/orig_flow:;/' fs/notify/fdinfo.c
+          grep -q '^orig_flow:;$' fs/notify/fdinfo.c
+
+      - name: 加入 NoMount
+        working-directory: src
+        run: |
+          git init -q NoMount
+          git -C NoMount fetch -q --depth=1 https://github.com/maxsteeel/nomount "$NOMOUNT_SHA"
+          git -C NoMount checkout -q FETCH_HEAD
+          ln -sfn ../NoMount/kernel/src fs/nomount
+          printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          line=$(grep -n '^endmenu' fs/Kconfig | tail -n1 | cut -d: -f1)
+          sed -i "${line}i source \"fs/nomount/Kconfig\"" fs/Kconfig
+
+      - name: 加入 BakaSU
+        working-directory: src
+        run: |
+          rm -rf KernelSU
+          git clone -q https://github.com/Baka-SU/BakaSU KernelSU
+          git -C KernelSU checkout -q -B main "$BAKASU_SHA"
+          test "$((30700 + $(git -C KernelSU rev-list --count HEAD)))" = "$BAKASU_VERSION"
+          ln -sfn ../KernelSU/kernel drivers/kernelsu
+          grep -q kernelsu drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          curl -fsSL --retry 5 -o ../hooks.sh "$HOOKS_URL"
+          echo "$HOOKS_SHA256  ../hooks.sh" | sha256sum -c
+          bash ../hooks.sh
+          for f in fs/exec.c fs/open.c fs/stat.c fs/read_write.c kernel/reboot.c kernel/sys.c drivers/input/input.c; do
+            grep -q ksu_handle "$f" || { echo "::error::$f 没有注入钩子"; exit 1; }
+          done
+
+      - name: 生成配置
+        working-directory: src
+        run: |
+          printf '%s\n' CONFIG_VIRTUALIZATION=y CONFIG_KVM=y CONFIG_VHOST_NET=y >> arch/arm64/configs/PFGM00_defconfig
+
+          args=(O=out ARCH=arm64 CC=clang HOSTCC=clang HOSTCXX=clang++ LD=ld.lld)
+          make "${args[@]}" PFGM00_defconfig
+
+          # 与 r204 相同：BBR + SUSFS + NoMount
+          on=(TCP_CONG_BBR NET_SCH_FQ KSU KSU_SUSFS NOMOUNT KEYS)
+          off=(KSU_MANUAL_HOOK KSU_TRACEPOINT_HOOK KSU_SUSFS_SUS_SU)
+
+          # 与本仓库 enable_droidspace 开关相同
+          on+=(SYSCTL SYSVIPC POSIX_MQUEUE NAMESPACES PID_NS UTS_NS IPC_NS NET_NS
+            MULTIUSER USER_NS DEVTMPFS DEVTMPFS_MOUNT SECCOMP SECCOMP_FILTER
+            CGROUPS CGROUP_DEVICE CGROUP_PIDS MEMCG CGROUP_SCHED FAIR_GROUP_SCHED
+            CGROUP_FREEZER CGROUP_NET_PRIO OVERLAY_FS TMPFS_POSIX_ACL TMPFS_XATTR
+            FW_LOADER FW_LOADER_USER_HELPER VETH BRIDGE NETFILTER BRIDGE_NETFILTER
+            NETFILTER_ADVANCED NF_CONNTRACK IP_NF_IPTABLES IP_NF_FILTER NF_NAT
+            NF_TABLES IP_NF_TARGET_MASQUERADE NETFILTER_XT_TARGET_TCPMSS
+            NETFILTER_XT_MATCH_ADDRTYPE NF_CONNTRACK_NETLINK NF_NAT_REDIRECT
+            IP_ADVANCED_ROUTER IP_MULTIPLE_TABLES NF_CONNTRACK_IPV4 NF_NAT_IPV4
+            IP_NF_NAT NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_STATE
+            NETFILTER_XT_MATCH_CONNTRACK NETFILTER_XT_MATCH_MULTIPORT
+            NETFILTER_XT_MATCH_HL IP_NF_TARGET_REJECT NETFILTER_XT_TARGET_LOG
+            NETFILTER_XT_MATCH_RECENT NETFILTER_XT_MATCH_LIMIT
+            NETFILTER_XT_MATCH_HASHLIMIT NETFILTER_XT_MATCH_OWNER
+            NETFILTER_XT_MATCH_PKTTYPE NETFILTER_XT_MATCH_MARK
+            NETFILTER_XT_TARGET_MARK IP_SET IP_SET_HASH_IP IP_SET_HASH_NET
+            NETFILTER_XT_SET NETFILTER_NETLINK_QUEUE NETFILTER_NETLINK_LOG
+            NETFILTER_XT_TARGET_NFLOG SECTION_MISMATCH_WARN_ONLY)
+          off+=(ANDROID_PARANOID_NETWORK)
+
+          for o in "${on[@]}"; do ./scripts/config --file out/.config --enable "$o"; done
+          for o in "${off[@]}"; do ./scripts/config --file out/.config --disable "$o"; done
+          make "${args[@]}" olddefconfig
+          cp out/.config ../dist/config
+
+          bad=0
+          for o in VIRTUALIZATION KVM KVM_ARM_HOST VHOST_NET KSU KSU_SUSFS NOMOUNT KEYS TCP_CONG_BBR \
+            SYSVIPC POSIX_MQUEUE PID_NS UTS_NS IPC_NS NET_NS USER_NS CGROUP_DEVICE CGROUP_PIDS \
+            CGROUP_FREEZER CGROUP_NET_PRIO MEMCG CPUSETS SECCOMP_FILTER DEVTMPFS OVERLAY_FS VETH BRIDGE \
+            BRIDGE_NETFILTER NF_TABLES NF_CONNTRACK_NETLINK IP_NF_NAT IP_NF_TARGET_MASQUERADE \
+            NETFILTER_XT_MATCH_ADDRTYPE TUN FUSE_FS; do
+            grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o 不是 y"; bad=1; }
+          done
+          for o in RT_GROUP_SCHED KSU_MANUAL_HOOK KSU_TRACEPOINT_HOOK; do
+            ! grep -q "^CONFIG_$o=" out/.config || { echo "::error::CONFIG_$o 不该打开"; bad=1; }
+          done
+          exit $bad
+
+      - name: 编译内核
+        working-directory: src
+        env:
+          KBUILD_BUILD_USER: build
+          KBUILD_BUILD_HOST: github-actions
+        run: |
+          set -o pipefail
+          export LOCALVERSION="-g${GITHUB_SHA:0:10}-kvm${GITHUB_RUN_NUMBER}-$(date -u +%Y%m%dT%H%M%SZ)"
+          make -j"$(nproc)" O=out ARCH=arm64 CC=clang HOSTCC=clang HOSTCXX=clang++ LD=ld.lld \
+            CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-android- \
+            CROSS_COMPILE_ARM32=arm-linux-androideabi- 2>&1 | tee ../dist/build.log
+
+      - name: 收集产物
+        working-directory: src
+        run: |
+          cp out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz out/System.map out/.config ../dist/
+          mv ../dist/.config ../dist/config
+          cd ../dist
+          ls -l
+          sha256sum Image Image.gz config kvmtest | tee sha256sums.txt
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-kernel
+          path: dist/
+          retention-days: 14
