@@ -1,6 +1,8 @@
 name: Build Kernel for PFGM00-MT6833
 
 on:
+  push:
+    branches: [build/pr-check-lxc]
   workflow_dispatch:
     inputs:
       # enable_all_roots:
@@ -88,16 +90,16 @@ jobs:
       - name: 生成矩阵与发布标签
         id: setup
         env:
-          ENABLE_ALL_ROOTS: ${{ inputs.enable_all_roots }}
-          ENABLE_KERNELSU: ${{ inputs.enable_kernelsu }}
-          ENABLE_KERNELSU_NEXT: ${{ inputs.enable_kernelsu_next }}
-          ENABLE_BAKASU: ${{ inputs.enable_bakasu }}
-          ENABLE_LXC_DOCKER: ${{ inputs.enable_lxc_docker }}
-          ENABLE_KVM: ${{ inputs.enable_kvm }}
-          ENABLE_BBR: ${{ inputs.enable_bbr }}
-          ENABLE_DROIDSPACE: ${{ inputs.enable_droidspace }}
-          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
-          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+          ENABLE_ALL_ROOTS: ${{ false }}
+          ENABLE_KERNELSU: ${{ false }}
+          ENABLE_KERNELSU_NEXT: ${{ false }}
+          ENABLE_BAKASU: ${{ true }}
+          ENABLE_LXC_DOCKER: ${{ true }}
+          ENABLE_KVM: ${{ false }}
+          ENABLE_BBR: ${{ false }}
+          ENABLE_DROIDSPACE: ${{ false }}
+          ENABLE_SUSFS: ${{ false }}
+          ENABLE_NOMOUNT: ${{ false }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -e
@@ -179,10 +181,10 @@ jobs:
         id: root_config
         shell: bash
         env:
-          ENABLE_ALL_ROOTS: ${{ inputs.enable_all_roots }}
-          ENABLE_KERNELSU: ${{ inputs.enable_kernelsu }}
-          ENABLE_KERNELSU_NEXT: ${{ inputs.enable_kernelsu_next }}
-          ENABLE_BAKASU: ${{ inputs.enable_bakasu }}
+          ENABLE_ALL_ROOTS: ${{ false }}
+          ENABLE_KERNELSU: ${{ false }}
+          ENABLE_KERNELSU_NEXT: ${{ false }}
+          ENABLE_BAKASU: ${{ true }}
         run: |
           set -euo pipefail
 
@@ -268,13 +270,13 @@ jobs:
       ARTIFACT_NAME: ${{ matrix.artifact }}
       FEATURE_SUFFIX: ${{ needs.setup.outputs.feature_suffix }}
       RELEASE_TAG: ${{ needs.setup.outputs.tag }}
-      ENABLE_LXC_DOCKER: ${{ inputs.enable_lxc_docker }}
-      ENABLE_KVM: ${{ inputs.enable_kvm }}
-      ENABLE_BBR: ${{ inputs.enable_bbr }}
-      ENABLE_DROIDSPACE: ${{ inputs.enable_droidspace }}
-      ENABLE_SUSFS: ${{ inputs.enable_susfs }}
-      ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
-      BRANCH: ${{ inputs.branch }}
+      ENABLE_LXC_DOCKER: ${{ true }}
+      ENABLE_KVM: ${{ false }}
+      ENABLE_BBR: ${{ false }}
+      ENABLE_DROIDSPACE: ${{ false }}
+      ENABLE_SUSFS: ${{ false }}
+      ENABLE_NOMOUNT: ${{ false }}
+      BRANCH: ${{ 'fix/kernel-bugs-cves' }}
     permissions:
       contents: write
       packages: read
@@ -834,14 +836,14 @@ jobs:
       # ================================================================
       - name: Generate Telegram caption
         id: gen_caption
-        if: ${{ inputs.tg }}
+        if: ${{ false }}
         env:
           ROOT_TYPE: ${{ matrix.root }}
-          ENABLE_BBR: ${{ inputs.enable_bbr }}
-          ENABLE_DROIDSPACE: ${{ inputs.enable_droidspace }}
-          ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
-          ENABLE_LXC_DOCKER: ${{ inputs.enable_lxc_docker }}
-          ENABLE_KVM: ${{ inputs.enable_kvm }}
+          ENABLE_BBR: ${{ false }}
+          ENABLE_DROIDSPACE: ${{ false }}
+          ENABLE_NOMOUNT: ${{ false }}
+          ENABLE_LXC_DOCKER: ${{ true }}
+          ENABLE_KVM: ${{ false }}
           SUSFS_EFFECTIVE: ${{ matrix.susfs }}
         run: |
           COMMIT_SHA=$(git rev-parse --short HEAD)
@@ -898,7 +900,7 @@ jobs:
       # Upload to Telegram（仅 AK3 zip，单文件走 sendDocument）
       # ================================================================
       - name: Upload to Telegram
-        if: ${{ inputs.tg }}
+        if: ${{ false }}
         continue-on-error: true
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -933,7 +935,7 @@ jobs:
   # ================================
   release:
     needs: [setup, build]
-    if: needs.setup.outputs.total != '0'
+    if: false  # 测试分支：不发布 Release
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -952,16 +954,16 @@ jobs:
             echo ""
             echo "| Variable | Value |"
             echo "|------|-----|"
-            echo "| **Branch** | ${{ inputs.branch }} |"
+            echo "| **Branch** | ${{ 'fix/kernel-bugs-cves' }} |"
             echo "| **Total** | ${{ needs.setup.outputs.total }} |"
             echo "| **Publish Tag** | ${{ needs.setup.outputs.tag }} |"
             echo "| **Tag Features** | \`${{ needs.setup.outputs.tag_features }}\` |"
             echo "| **Root Type** | \`${{ needs.setup.outputs.root_config }}\` |"
             echo "| **Root Count** | ${{ needs.setup.outputs.root_count }} |"
-            echo "| **Enable BBR** | ${{ inputs.enable_bbr }} |"
-            echo "| **Enable DroidSpace** | ${{ inputs.enable_droidspace }} |"
-            echo "| **Enable SUSFS (BakaSU only)** | ${{ inputs.enable_susfs }} |"
-            echo "| **Enable NoMount** | ${{ inputs.enable_nomount }} |"
+            echo "| **Enable BBR** | ${{ false }} |"
+            echo "| **Enable DroidSpace** | ${{ false }} |"
+            echo "| **Enable SUSFS (BakaSU only)** | ${{ false }} |"
+            echo "| **Enable NoMount** | ${{ false }} |"
             echo ""
             echo "> ⚠️ SUSFS only applies to the BakaSU branch; RKSU/KernelSU-Next will automatically ignore this item."
             echo "> ⚠️ LXC/Docker & KVM have been marked as Deprecated. Please build them yourself if needed."
